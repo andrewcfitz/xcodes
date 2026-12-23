@@ -82,6 +82,12 @@ public struct Shell: Sendable {
     public var getUserCacheDir = Shell.shared.getUserCacheDir
     public var touchInstallCheck = Shell.shared.touchInstallCheck
     public var installedRuntimes = Shell.shared.installedRuntimes
+    // The empty input makes an image with a license agreement fail instead of waiting on a prompt nobody sees.
+    public var mountToolImage: @Sendable (URL) async throws -> ProcessOutput = { try await Process.runAsync(Path.root.usr.bin.hdiutil, input: "", "attach", "-nobrowse", "-readonly", "-plist", $0.path) }
+    public var copyBundle: @Sendable (URL, URL) async throws -> ProcessOutput = { try await Process.runAsync(Path.root.usr.bin.ditto, $0.path, $1.path) }
+    public var verifyAppleCode: @Sendable (URL) async throws -> ProcessOutput = { try await Process.runAsync(Path.root.usr.bin.codesign, "--verify", "--strict", "-R", "=anchor apple", $0.path) }
+    public var checkPackageSignature: @Sendable (URL) async throws -> ProcessOutput = { try await Process.runAsync(Path.root.usr.sbin.pkgutil, "--check-signature", $0.path) }
+    public var installPackageAsRoot: @Sendable (URL, String?) async throws -> ProcessOutput = { try await Process.sudoAsync(password: $1, Path.root.usr.sbin.installer, "-pkg", $0.path, "-target", "/") }
 
     public var validateSudoAuthentication: @Sendable () async throws -> ProcessOutput = { try await Process.runAsync(Path.root.usr.bin.sudo, "-nv") }
     public func authenticateSudoerIfNecessaryAsync(passwordInput: @escaping @Sendable () async throws -> String) async throws -> String? {
@@ -272,6 +278,8 @@ public struct Files: Sendable {
     public func createDirectory(at url: URL, withIntermediateDirectories createIntermediates: Bool, attributes: [FileAttributeKey : Any]? = nil) throws {
         try createDirectory(url, createIntermediates, attributes)
     }
+
+    public var setCurrentUserAsOwner: @Sendable (Path) -> Void = { $0.setCurrentUserAsOwner() }
 
     public var contentsOfDirectory: @Sendable (URL) throws -> [URL] = { try FileManager.default.contentsOfDirectory(at: $0, includingPropertiesForKeys: nil, options: []) }
 

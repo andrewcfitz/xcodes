@@ -44,6 +44,11 @@ extension Shell {
             getUserCacheDir: { Shell.processOutputMock },
             touchInstallCheck: { _, _, _ in Shell.processOutputMock },
             installedRuntimes: { Shell.processOutputMock },
+            mountToolImage: { _ in Shell.processOutputMock },
+            copyBundle: { _, _ in Shell.processOutputMock },
+            verifyAppleCode: { _ in Shell.processOutputMock },
+            checkPackageSignature: { _ in Shell.processOutputMock },
+            installPackageAsRoot: { _, _ in Shell.processOutputMock },
             validateSudoAuthentication: { Shell.processOutputMock },
             // Deliberately using real implementation of authenticateSudoerIfNecessary since it depends on others that can be mocked
             xcodeSelectPrintPath: { Shell.processOutputMock },
@@ -84,6 +89,7 @@ extension Files {
             trashItem: { _ in return URL(fileURLWithPath: "\(NSHomeDirectory())/.Trash") },
             createFile: { _, _, _ in return true },
             createDirectory: { _, _, _ in },
+            setCurrentUserAsOwner: { _ in },
             contentsOfDirectory: { _ in [] },
             installedXcodes: { _ in [] }
         )

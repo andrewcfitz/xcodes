@@ -11,9 +11,14 @@ func configureRainbow(enabled: Bool) {
     Rainbow.enabled = Rainbow.enabled && enabled
 }
 
+private func resolvedDirectory(_ value: String) -> Path? {
+    guard let first = value.first, first != "/", first != "~" else { return Path(value) }
+    return Path("\(FileManager.default.currentDirectoryPath)/\(value)")
+}
+
 func getDirectory(possibleDirectory: String?, default: Path = Path.root.join("Applications")) -> Path {
-    let directory = possibleDirectory.flatMap(Path.init) ??
-        ProcessInfo.processInfo.environment["XCODES_DIRECTORY"].flatMap(Path.init) ??
+    let directory = possibleDirectory.flatMap(resolvedDirectory) ??
+        ProcessInfo.processInfo.environment["XCODES_DIRECTORY"].flatMap(resolvedDirectory) ??
         `default`
     guard directory.isDirectory else {
         Current.logging.log("Directory argument must be a directory, but was provided \(directory.string).".red)
@@ -55,6 +60,15 @@ struct GlobalColorOption: ParsableArguments {
     var color: Bool = true
 }
 
+struct ToolsSessionOptions: ParsableArguments {
+    @Flag(help: "Use fastlane spaceship session.")
+    var useFastlaneAuth: Bool = false
+
+    @Option(help: "The fastlane spaceship user.",
+            completion: .shellCommand("ls \(FastlaneSessionManager.Constants.fastlaneSpaceshipDir)"))
+    var fastlaneUser: String = FastlaneSessionManager.Constants.fastlaneSessionEnvVarName
+}
+
 extension ArchitectureFilter: @retroactive ExpressibleByArgument {
     public init?(argument: String) {
         self.init(argument)
@@ -66,7 +80,7 @@ struct Xcodes: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         abstract: "Manage the Xcodes installed on your Mac",
         shouldDisplay: true,
-        subcommands: [Download.self, Install.self, Installed.self, List.self, Runtimes.self, Select.self, Uninstall.self, Update.self, Version.self, Signout.self]
+        subcommands: [Download.self, Install.self, Installed.self, List.self, Runtimes.self, Select.self, Uninstall.self, Update.self, Version.self, Signout.self, Tools.self]
     )
 
     private struct Services {
@@ -646,6 +660,230 @@ struct Xcodes: AsyncParsableCommand {
             } catch {
                 Current.logging.log(error.legibleLocalizedDescription)
                 Signout.exit()
+            }
+        }
+    }
+
+    struct Tools: AsyncParsableCommand {
+        static let configuration = CommandConfiguration(
+            abstract: "List, download, and install other downloads from Apple's developer site",
+            subcommands: [List.self, Download.self, Install.self],
+            defaultSubcommand: List.self
+        )
+
+        static func chooseItem(from catalog: ToolCatalog, words: [String], latest: Bool) throws -> ToolDownload {
+            let query = words.joined(separator: " ")
+            guard latest else { return try catalog.item(named: query) }
+            let item = try catalog.latestItem(matching: query)
+            Current.logging.log("Latest release: \(item.name)")
+            return item
+        }
+
+        struct Download: AsyncParsableCommand {
+            static let configuration = CommandConfiguration(
+                abstract: "Download the files of one item",
+                discussion: """
+                            EXAMPLES:
+                              xcodes tools download Additional Tools for Xcode 26
+                              xcodes tools download Additional Tools for Xcode --latest
+                              xcodes tools download <name> --file <filename> --directory ~/Archive
+                            """
+            )
+
+            @Argument(help: "The name of the download, or words from it that match only one")
+            var name: [String]
+
+            @Flag(help: "Choose the newest release that matches, skipping betas and release candidates.")
+            var latest = false
+
+            @Option(help: "Only download the file with this name.")
+            var file: String?
+
+            @Option(help: "The directory to download to. Defaults to ~/Downloads.",
+                    completion: .directory)
+            var directory: String?
+
+            @Option(help: "The path to an aria2 executable. Searches $PATH by default.",
+                    completion: .file())
+            var aria2: String?
+
+            @Flag(help: "Don't use aria2 to download, even if its available.")
+            var noAria2: Bool = false
+
+            @OptionGroup
+            var sessionOptions: ToolsSessionOptions
+
+            @OptionGroup
+            var globalColor: GlobalColorOption
+
+            func run() async throws {
+                configureRainbow(enabled: globalColor.color)
+
+                let downloader = noAria2 ? Downloader.urlSession : Downloader(aria2Path: aria2)
+                let destination = getDirectory(possibleDirectory: directory, default: .environmentDownloads)
+                guard destination.isWritable else { throw ToolError.notWritable(destination.string) }
+                let services = Xcodes.makeServices()
+
+                if sessionOptions.useFastlaneAuth {
+                    services.fastlaneSessionManager.setupFastlaneAuth(fastlaneUser: sessionOptions.fastlaneUser)
+                }
+
+                // Fetched even when nothing needs listing: the response sets the cookie that authorizes the download.
+                let catalog = try await ToolCatalog.fetch(sessionService: services.sessionService)
+                let item = try Tools.chooseItem(from: catalog, words: name, latest: latest)
+                let files = try ToolDownloader.filesToDownload(from: item, named: file)
+                let paths = try await ToolDownloader(downloader: downloader).download(files, to: destination, policy: .stop)
+                paths.forEach { Current.logging.log("Saved \($0.string)") }
+            }
+        }
+
+        struct Install: AsyncParsableCommand {
+            static let configuration = CommandConfiguration(
+                abstract: "Download and install one item",
+                discussion: """
+                            Installs apps, folders and packages from a .dmg or .pkg. Packages ask for your macOS password.
+
+                            EXAMPLES:
+                              xcodes tools install Additional Tools for Xcode 26
+                              xcodes tools install Icon Composer --latest
+                              xcodes tools install <name> --file <filename> --force
+                            """
+            )
+
+            @Argument(help: "The name of the download, or words from it that match only one")
+            var name: [String]
+
+            @Flag(help: "Choose the newest release that matches, skipping betas and release candidates.")
+            var latest = false
+
+            @Option(help: "Install the file with this name.")
+            var file: String?
+
+            @Option(help: "The directory to install apps and folders to, not packages. Defaults to /Applications.",
+                    completion: .directory)
+            var directory: String?
+
+            @Flag(help: "Replace an existing app or folder, moving it to the Trash.")
+            var force: Bool = false
+
+            @Flag(help: "Don't delete the downloaded archive after installing.")
+            var keepArchive: Bool = false
+
+            @Option(help: "The path to an aria2 executable. Searches $PATH by default.",
+                    completion: .file())
+            var aria2: String?
+
+            @Flag(help: "Don't use aria2 to download, even if its available.")
+            var noAria2: Bool = false
+
+            @OptionGroup
+            var sessionOptions: ToolsSessionOptions
+
+            @OptionGroup
+            var globalColor: GlobalColorOption
+
+            func run() async throws {
+                configureRainbow(enabled: globalColor.color)
+
+                let downloader = noAria2 ? Downloader.urlSession : Downloader(aria2Path: aria2)
+                let destination = getDirectory(possibleDirectory: directory)
+                let services = Xcodes.makeServices()
+
+                if sessionOptions.useFastlaneAuth {
+                    services.fastlaneSessionManager.setupFastlaneAuth(fastlaneUser: sessionOptions.fastlaneUser)
+                }
+
+                let catalog = try await ToolCatalog.fetch(sessionService: services.sessionService)
+                let item = try Tools.chooseItem(from: catalog, words: name, latest: latest)
+                let file = try ToolDownloader.fileToInstall(from: item, named: file)
+                let archive = ToolDownloader.cacheDirectory(for: file)/file.filename
+                try await Self.finish(archive: archive, keepArchive: keepArchive) {
+                    let cache = try ToolDownloader.prepareCacheDirectory(for: file)
+                    _ = try await ToolDownloader(downloader: downloader).download([file], to: cache, policy: .replace)
+                    return try await ToolInstaller().install(archive: archive.url, itemName: item.name, to: destination, force: force)
+                }
+            }
+
+            static func finish(archive: Path, keepArchive: Bool, install: () async throws -> ToolInstaller.InstallResult) async throws {
+                let reportArchive = {
+                    guard Current.files.fileExistsAtPath(archive.string) else { return }
+                    Current.logging.log("Archive kept at \(archive.string)")
+                }
+
+                do {
+                    switch try await install() {
+                    case let .placed(path): Current.logging.log("Installed \(path.string)")
+                    case let .package(name): Current.logging.log("Installed \(name)")
+                    }
+                } catch {
+                    reportArchive()
+                    throw error
+                }
+
+                // A failed delete must not turn a finished install into a failed command.
+                if keepArchive || (try? Current.files.removeItem(at: archive.url)) == nil {
+                    reportArchive()
+                }
+            }
+        }
+
+        struct List: AsyncParsableCommand {
+            static let configuration = CommandConfiguration(
+                abstract: "List the available downloads, newest first"
+            )
+
+            @Argument(help: "Only list downloads whose names contain all of these words")
+            var query: [String] = []
+
+            @OptionGroup
+            var sessionOptions: ToolsSessionOptions
+
+            @OptionGroup
+            var globalColor: GlobalColorOption
+
+            func run() async throws {
+                configureRainbow(enabled: globalColor.color)
+                let services = Xcodes.makeServices()
+
+                if sessionOptions.useFastlaneAuth {
+                    services.fastlaneSessionManager.setupFastlaneAuth(fastlaneUser: sessionOptions.fastlaneUser)
+                }
+
+                let catalog = try await ToolCatalog.fetch(sessionService: services.sessionService)
+                let search = query.joined(separator: " ")
+                let items = catalog.search(search)
+                guard !items.isEmpty else {
+                    Current.logging.log("No downloads match \"\(search)\".")
+                    return
+                }
+                Self.table(items).forEach { Current.logging.log($0) }
+            }
+
+            static func table(_ items: [ToolDownload]) -> [String] {
+                let dateFormatter = DateFormatter()
+                dateFormatter.locale = Locale(identifier: "en_US_POSIX")
+                dateFormatter.dateFormat = "yyyy-MM-dd"
+
+                let rows = items.map { item in
+                    let sizes = item.files.compactMap(\.size)
+                    let size = sizes.count == item.files.count
+                        ? ByteCountFormatter.string(fromByteCount: sizes.reduce(0, +), countStyle: .file)
+                        : ""
+                    var types: [String] = []
+                    for type in item.files.map(\.fileExtension) where !types.contains(type) {
+                        types.append(type)
+                    }
+                    return [item.name, item.date.map(dateFormatter.string(from:)) ?? "", size, types.joined(separator: ", ")]
+                }
+                let widths = (0..<4).map { column in rows.map { $0[column].utf16.count }.max() ?? 0 }
+
+                return rows.map { row in
+                    var line = zip(row, widths)
+                        .map { $0.padding(toLength: $1, withPad: " ", startingAt: 0) }
+                        .joined(separator: "   ")
+                    while line.hasSuffix(" ") { line.removeLast() }
+                    return line
+                }
             }
         }
     }
